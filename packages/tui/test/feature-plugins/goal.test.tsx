@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
+import { Goal } from "@opencode/schema/goal"
 import { createSignal, onMount } from "solid-js"
 import { ConfigProvider } from "../../src/config"
 import { Keymap } from "../../src/context/keymap"
@@ -41,7 +42,7 @@ test.each([
   async ({ width, height }) => {
     await using temporary = await tmpdir()
     const commands: { sessionID: string; name: string; text: string }[] = []
-    const [goal] = createSignal({
+    const [goal, setGoal] = createSignal<Goal.State>({
       id: "goal_1",
       objective,
       status: "active" as const,
@@ -120,7 +121,9 @@ test.each([
       expect(bottom).toContain("◎ Active")
       expect(bottom).toContain("Waiting on test run")
       expect(bottom).toContain("1 queued")
-      expect(bottom).toContain("Follow up after the long")
+      expect(bottom).toContain("1. Follow up after the long")
+      expect(bottom).toContain("/goal skip <n> drops number n")
+      expect(bottom).toContain("skip s")
       expect(bottom).toContain("pause p")
       expect(bottom).toContain("clear x")
       expect(bottom).not.toContain("Step 1:")
@@ -134,6 +137,25 @@ test.each([
       app.mockInput.pressKey("p")
       await app.renderOnce()
       expect(commands).toEqual([{ sessionID: "ses_1", name: "goal", text: "pause" }])
+
+      app.mockInput.pressKey("s")
+      await app.renderOnce()
+      expect(commands).toEqual([
+        { sessionID: "ses_1", name: "goal", text: "pause" },
+        { sessionID: "ses_1", name: "goal", text: "skip" },
+      ])
+
+      // Skipping moves on to the next queued objective, so with nothing queued the panel offers no skip.
+      setGoal({ ...goal(), queue: undefined })
+      app.mockInput.pressKey("END")
+      await app.renderOnce()
+      const unqueued = app.captureCharFrame()
+      expect(unqueued).toContain("pause p")
+      expect(unqueued).not.toContain("skip s")
+      expect(unqueued).not.toContain("/goal skip <n>")
+      app.mockInput.pressKey("s")
+      await app.renderOnce()
+      expect(commands).toHaveLength(2)
 
       app.mockInput.pressEscape()
       await app.renderOnce()

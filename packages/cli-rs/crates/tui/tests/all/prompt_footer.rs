@@ -126,7 +126,7 @@ fn a_remount_while_the_read_is_pending_keeps_the_read() {
 }
 
 #[test]
-fn the_footer_counts_the_queued_goals_and_the_panel_lists_them() {
+fn the_footer_counts_the_queued_goals_and_the_panel_numbers_them() {
     let server = Gated::new(true);
     let h = mount(&server, 100, true);
     h.wait_for("◎ goal");
@@ -142,7 +142,20 @@ fn the_footer_counts_the_queued_goals_and_the_panel_lists_them() {
     let (x, y) = support::at(&h.app.text(), "◎ goal +2").unwrap();
     h.app.click(x, y);
     let screen = h.wait_for("2 queued");
-    assert!(screen.contains("• Write the changelog") && screen.contains("• Tag the release"), "{screen}");
+    // Numbered as `/goal skip <n>` counts them.
+    assert!(screen.contains("1. Write the changelog") && screen.contains("2. Tag the release"), "{screen}");
+    assert!(screen.contains("/goal skip <n> drops number n") && screen.contains("skip s"), "{screen}");
+
+    // Skipping moves on to the next queued objective, so with nothing queued the open panel offers no skip.
+    server.memory.emit(&json!({
+        "id": "evt_goal_unqueue", "created": 4, "type": "rpc.opencode.goal.changed",
+        "location": { "directory": DIRECTORY },
+        "data": { "sessionID": "ses_a", "goal": goal("active", None) },
+    }));
+    h.wait("the queue to leave the panel", || !h.app.text().contains("2 queued"));
+    let screen = h.app.text();
+    assert!(screen.contains("pause p") && !screen.contains("skip s"), "{screen}");
+    assert!(!screen.contains("/goal skip <n>"), "{screen}");
 }
 
 #[test]

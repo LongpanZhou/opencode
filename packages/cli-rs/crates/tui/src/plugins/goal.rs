@@ -19,6 +19,7 @@ const PANEL: &str = "goal";
 const SHOW: &str = "prompt.goal.show";
 const PAUSE: &str = "prompt.goal.pause";
 const RESUME: &str = "prompt.goal.resume";
+const SKIP: &str = "prompt.goal.skip";
 const CLEAR: &str = "prompt.goal.clear";
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -66,7 +67,13 @@ impl Goals {
         setup.on_event(&[CHANGED, "server.connected"], move |host, event| goals.event(host, event));
         let goals = self.clone();
         setup.on_reply(move |host, id, result| goals.reply(host, id, result));
-        for (name, text) in [(SHOW, None), (PAUSE, Some("pause")), (RESUME, Some("resume")), (CLEAR, Some("clear"))] {
+        for (name, text) in [
+            (SHOW, None),
+            (PAUSE, Some("pause")),
+            (RESUME, Some("resume")),
+            (SKIP, Some("skip")),
+            (CLEAR, Some("clear")),
+        ] {
             let goals = self.clone();
             setup.command(Command::new(name), move |host, session| {
                 let Some(session) = session else { return };
@@ -203,7 +210,8 @@ impl Goals {
         host.dialog(Dialog::Panel(panel(session, &goal)));
     }
 
-    /// `/goal pause`, `/goal resume`, or `/goal clear` through `session.command`; clear closes the panel first.
+    /// `/goal pause`, `/goal resume`, `/goal skip`, or `/goal clear` through `session.command`; clear closes the panel
+    /// first.
     fn command(&self, host: &dyn Host, session: &str, text: &str) {
         if text == "clear" {
             host.dialog(Dialog::Close { key: PANEL.to_owned() });
@@ -245,8 +253,8 @@ pub fn status(session: &str, goal: &Goal) -> abi::v2::Node {
         .on_click(Click::command(SHOW).input(session))
 }
 
-/// `GoalDialog`: the objective, the status and its reason, the queued objectives, and pause, resume, and clear. Its
-/// body scrolls within the screen (`fit_screen`).
+/// `GoalDialog`: the objective, the status and its reason, the numbered queue, and pause, resume, skip, and
+/// clear. Its body scrolls within the screen (`fit_screen`).
 fn panel(session: &str, goal: &Goal) -> Panel {
     let run = |name: &str| Action::command(name).input(session);
     let mut keys = Vec::new();
@@ -255,6 +263,10 @@ fn panel(session: &str, goal: &Goal) -> Panel {
     }
     if goal.status == Status::Paused {
         keys.push(("resume", "r", "Resume goal", RESUME));
+    }
+    // Skipping moves on to the next queued objective, so it needs one.
+    if goal.status != Status::Complete && !goal.queue.is_empty() {
+        keys.push(("skip", "s", "Skip goal", SKIP));
     }
     keys.push(("clear", "x", "Clear goal", CLEAR));
     let actions = keys.iter().map(|(title, key, _, name)| PanelAction {
@@ -282,9 +294,15 @@ fn panel(session: &str, goal: &Goal) -> Panel {
     if !goal.queue.is_empty() {
         let mut queued =
             vec![Node::text([Span::new(format!("{} queued", goal.queue.len()))]).fg("text.muted").wrap(Wrap::None)];
+        // Numbered as `/goal skip <n>` counts them.
         queued.extend(
-            goal.queue.iter().map(|objective| Node::text([Span::new(format!("• {objective}"))]).fg("text.muted")),
+            goal.queue.iter().enumerate().map(|(index, objective)| {
+                Node::text([Span::new(format!("{}. {objective}", index + 1))]).fg("text.muted")
+            }),
         );
+        if goal.status != Status::Complete {
+            queued.push(Node::text([Span::new("/goal skip <n> drops number n")]).fg("text.muted"));
+        }
         body.push(Node::column(queued));
     }
     Panel::new(PANEL.to_owned(), vec![Span::new("Goal")], Node::column(body).gap(1))
