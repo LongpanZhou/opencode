@@ -20,7 +20,7 @@ const unrelated = Session.ID.make("ses_goal_watchdog_unrelated")
 const parents: Record<string, Session.ID | undefined> = { [child]: sessionID, [grandchild]: child }
 
 type Execution = SessionEvent.Execution.Started | SessionEvent.Execution.Succeeded
-type Watched = Execution | SessionEvent.Step.Started
+type Watched = { readonly type: string; readonly data: unknown }
 
 const execution = (type: Execution["type"]): Execution => ({
   id: Event.ID.create(),
@@ -39,19 +39,31 @@ const done = () => Effect.succeed({ text: '{"verdict":"done","reason":"Done."}' 
 /**
  * Runs the goal plugin against stubbed domains: plugin storage in memory, and RPC that records what it publishes.
  * `review` answers the goal reviewer; by default it finds the goal met. `admit`, when given, holds every synthetic
- * message until it completes.
+ * message until it completes. A synthetic message is delivered as soon as it is admitted, unless `holdDelivery` is set;
+ * then `deliver` delivers the admitted ones.
  * `yieldOnRead` makes every storage read yield after it reads, as an asynchronous
  * store does, so concurrent commands interleave.
  */
 const run = Effect.fnUntraced(function* (
   seed?: Goal.State,
   review: () => Effect.Effect<{ text: string }, AIError> = done,
-  options: { readonly admit?: Deferred.Deferred<void, Error>; readonly yieldOnRead?: boolean } = {},
+  options: {
+    readonly admit?: Deferred.Deferred<void, Error>
+    readonly yieldOnRead?: boolean
+    readonly holdDelivery?: boolean
+  } = {},
 ) {
   const admit = options.admit
-  const events = yield* Queue.unbounded<Watched>()
+  // Every subscription gets every event; the host filters each by the types it asked for.
+  const subscribers: Array<Queue.Queue<Watched>> = []
   const publish = (event: Watched) =>
-    Queue.offer(events, event).pipe(Effect.andThen(Effect.yieldNow), Effect.andThen(Effect.yieldNow))
+    Effect.forEach(subscribers, (queue) => Queue.offer(queue, event)).pipe(
+      Effect.andThen(Effect.yieldNow),
+      Effect.andThen(Effect.yieldNow),
+    )
+  const admitted: string[] = []
+  // SAFETY: the plugin reads only the type, Session ID and inbox ID of a delivery event.
+  const delivered = (inboxID: string) => ({ type: "session.inbox.delivered", data: { sessionID, inboxID } })
   const synthetics: string[] = []
   const deliveries: Array<string | undefined> = []
   const descriptions: string[] = []
@@ -83,15 +95,17 @@ const run = Effect.fnUntraced(function* (
     get: (input) => Effect.sync(() => info(input.sessionID)),
     update: () => Effect.void,
     // SAFETY: the plugin ignores what an admitted synthetic message returns.
-    synthetic: ((input: { text: string; description?: string; delivery?: string }) =>
+    synthetic: ((input: { id: string; text: string; description?: string; delivery?: string }) =>
       (admit ? Deferred.await(admit) : Effect.void).pipe(
         Effect.andThen(
           Effect.sync(() => {
             synthetics.push(input.text)
             deliveries.push(input.delivery)
             if (input.description !== undefined) descriptions.push(input.description)
+            admitted.push(input.id)
           }),
         ),
+        Effect.andThen(options.holdDelivery ? Effect.void : publish(delivered(input.id))),
       )) as never,
     // SAFETY: the plugin reads only the text of the reviewer's answer.
     generate: (() => review()) as never,
@@ -138,8 +152,18 @@ const run = Effect.fnUntraced(function* (
             })) as never,
         },
       ),
-      // SAFETY: the plugin only filters the stream by event type.
-      event: { subscribe: () => Stream.fromQueue(events) as never },
+      event: {
+        // SAFETY: the plugin reads only the type and the fields these tests set on each event.
+        subscribe: () =>
+          Stream.unwrap(
+            Queue.unbounded<Watched>().pipe(
+              Effect.map((queue) => {
+                subscribers.push(queue)
+                return Stream.fromQueue(queue)
+              }),
+            ),
+          ) as never,
+      },
       command: {
         list: () => Effect.die("unused command.list"),
         transform: (callback) =>
@@ -174,7 +198,10 @@ const run = Effect.fnUntraced(function* (
       ),
     idle: () => idleHooks[0]?.({ sessionID, background: [] }) ?? Effect.die("the idle hook was not registered"),
     emit: (type: Execution["type"]) => publish(execution(type)),
+    // SAFETY: the plugin reads only the type, Session ID and error message of a failed execution.
+    fail: (message: string) => publish({ type: "session.execution.failed", data: { sessionID, error: { message } } }),
     step: (stepSessionID: Session.ID) => publish(step(stepSessionID)),
+    deliver: () => Effect.forEach(admitted.splice(0), (id) => publish(delivered(id)), { discard: true }),
   }
 })
 
@@ -515,6 +542,82 @@ describe("goal plugin waiting", () => {
         yield* plugin.command(input)
         expect(plugin.goal()?.objective).toBe(objective)
       }
+    }),
+  )
+
+  it.effect("does not judge a goal whose kickoff is not admitted yet", () =>
+    Effect.gen(function* () {
+      for (const action of ["start", "resume"] as const) {
+        const admit = yield* Deferred.make<void, Error>()
+        let reviews = 0
+        const review = () =>
+          Effect.sync(() => {
+            reviews++
+            return { text: '{"verdict":"blocked","reason":"Nothing mentions this goal."}' }
+          })
+        const plugin = yield* run(undefined, review, action === "resume" ? {} : { admit })
+        if (action === "resume") {
+          yield* plugin.command("Ship the release")
+          yield* plugin.command("pause")
+        }
+        const resume = action === "resume" ? yield* run(plugin.goal(), review, { admit }) : plugin
+        // The command writes the active goal, then waits on its kickoff while the running Session reaches idle.
+        const command = yield* resume
+          .command(action === "resume" ? "resume" : "Ship the release")
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        expect(resume.goal()).toMatchObject({ status: "active" })
+        // Judging would wait for the command's lock, so the idle hook runs alongside it and is joined once it ends.
+        const idle = yield* resume.idle().pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.succeed(admit, undefined)
+        yield* Fiber.join(command)
+        yield* Fiber.join(idle)
+
+        expect(reviews).toBe(0)
+        expect(resume.goal()).toMatchObject({ status: "active" })
+        expect(resume.synthetics).toHaveLength(1)
+      }
+    }),
+  )
+
+  it.effect("does not judge a goal whose kickoff waits in the inbox", () =>
+    Effect.gen(function* () {
+      let reviews = 0
+      const plugin = yield* run(
+        undefined,
+        () =>
+          Effect.sync(() => {
+            reviews++
+            return { text: '{"verdict":"blocked","reason":"Nothing mentions this goal."}' }
+          }),
+        { holdDelivery: true },
+      )
+      // The kickoff is admitted, but the running execution reaches idle before it is delivered.
+      yield* plugin.command("Ship the release")
+      yield* plugin.idle()
+      expect(reviews).toBe(0)
+      // A failure of that earlier execution does not pause the goal that has not run yet.
+      yield* plugin.fail("boom")
+      expect(plugin.goal()).toMatchObject({ status: "active" })
+
+      yield* plugin.deliver()
+      yield* plugin.idle()
+      expect(reviews).toBe(1)
+      expect(plugin.goal()).toMatchObject({ status: "paused", reason: "Nothing mentions this goal." })
+    }),
+  )
+
+  it.effect("pauses a goal whose queued kickoff is never delivered after the execution fails", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run(undefined, undefined, { holdDelivery: true })
+      yield* plugin.command("Ship the release")
+      // The failure belongs to earlier work, so it does not pause the goal, but nothing may deliver the kickoff.
+      yield* plugin.fail("Stopped")
+      expect(plugin.goal()).toMatchObject({ status: "active" })
+      yield* TestClock.adjust(GoalPlugin.WAIT_LIMIT)
+      expect(plugin.goal()).toMatchObject({
+        status: "paused",
+        reason: "Nothing ran for 30 minutes while the goal waited on background work",
+      })
     }),
   )
 

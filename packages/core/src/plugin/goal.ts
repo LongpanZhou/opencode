@@ -6,7 +6,9 @@ import type { SessionIdleBackground } from "@opencode/plugin/effect/session"
 import { Goal } from "@opencode/schema/goal"
 import { Session } from "@opencode/schema/session"
 import { isExactRootFallback, withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { Cause, Clock, DateTime, Duration, Effect, FiberMap, Option, Schema, Stream } from "effect"
+import { Cause, Clock, DateTime, Duration, Effect, FiberMap, FiberSet, Option, Schema, Stream } from "effect"
+import type { SessionInbox } from "@opencode/schema/session-inbox"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { KV } from "../kv.js"
 import CONTINUATION from "./goal/continuation.txt"
@@ -111,8 +113,11 @@ export const Plugin = define({
 
     // Puts back the goal a `/goal` command replaced when the message meant to drive the new one was not admitted.
     // Runs under the command's lock.
-    const restore = (sessionID: Session.ID, goal: State | undefined) =>
-      write(sessionID, goal).pipe(
+    const restore = (sessionID: Session.ID, goal: State | undefined, id: SessionMessage.ID) =>
+      Effect.sync(() => {
+        if (undelivered.get(sessionID)?.id === id) undelivered.delete(sessionID)
+      }).pipe(
+        Effect.andThen(write(sessionID, goal)),
         Effect.catchCause((cause) =>
           Effect.logWarning("failed to restore the goal after its message was not admitted", { sessionID, cause }),
         ),
@@ -156,6 +161,95 @@ export const Plugin = define({
     // One compaction per round when the reviewer's request is too large; a second overflow pauses instead. An entry
     // lives only until the reviewer answers or the hook finds the goal no longer active.
     const compacted = new Map<Session.ID, string>()
+
+    // The kickoff or resume continuation a `/goal` command admitted, by Session, until the runner delivers it. The
+    // runner checks for pending input before it runs the idle hook, so a running execution can reach the hook with
+    // the goal already active while its message still waits in the inbox. Judging then would review a goal the
+    // conversation has not seen; delivering the message runs the hook again. `goalID` is the goal the message drives
+    // and `previous` the goal the command replaced, put back if the message is discarded instead of delivered.
+    // `delivery` is how it waits in the inbox now, and `stopped` records a user stop that no later prompt from the
+    // user superseded.
+    type Pending = {
+      readonly id: SessionMessage.ID
+      readonly goalID: string
+      readonly previous: State | undefined
+      delivery: SessionInbox.Delivery | undefined
+      stopped: boolean
+    }
+    const undelivered = new Map<Session.ID, Pending>()
+
+    // A cancelled kickoff, including one a committed revert drops, never reaches the conversation, so the `/goal`
+    // command that admitted it is undone, unless that goal was cleared or replaced since. Objectives queued behind the
+    // discarded goal keep their turn.
+    const discard = (sessionID: Session.ID, pending: Pending, stopped: boolean) =>
+      exclusive(
+        sessionID,
+        Effect.gen(function* () {
+          const entry = undelivered.get(sessionID)
+          if (entry?.id !== pending.id) return
+          undelivered.delete(sessionID)
+          const current = yield* read(sessionID)
+          if (current?.id !== entry.goalID) return
+          const queue = current.queue ?? []
+          // A discarded resume continuation: the goal goes back to paused, and its queue already holds what was
+          // queued before the resume and since.
+          if (entry.previous?.status === "paused")
+            return yield* write(sessionID, queue.length > 0 ? { ...entry.previous, queue } : entry.previous)
+          const [next, ...rest] = queue
+          if (next === undefined) return yield* write(sessionID, entry.previous)
+          // The first queued objective starts in the discarded goal's place, with its kickoff delivered the same way.
+          // It starts paused, without a kickoff, if that goal was paused, by the user or the wait limit, or the user
+          // stopped the Session while its kickoff waited.
+          const started = start(next, rest, yield* Clock.currentTimeMillis)
+          if (current.status === "paused")
+            return yield* write(sessionID, { ...started, status: "paused", reason: current.reason })
+          if (stopped || entry.stopped)
+            return yield* write(sessionID, { ...started, status: "paused", reason: "Stopped by the user" })
+          const replacement: Pending = {
+            id: SessionMessage.ID.create(),
+            goalID: started.id,
+            previous: entry.previous,
+            delivery: entry.delivery,
+            stopped: false,
+          }
+          undelivered.set(sessionID, replacement)
+          yield* write(sessionID, started)
+          return replacement
+        }),
+      ).pipe(
+        Effect.flatMap((replacement) => (replacement ? admitReplacement(sessionID, replacement) : Effect.void)),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("failed to undo a discarded goal kickoff", { sessionID, cause }),
+        ),
+      )
+
+    // A stop is only reported once the stopped execution settles, which can come after the user cancelled the
+    // kickoff, so the replacement kickoff waits, outside the lock the idle hook needs, for the Session to settle. Its
+    // entry is registered meanwhile, so a stop reported by then marks it and the objective is paused instead.
+    const admitReplacement = (sessionID: Session.ID, replacement: Pending) =>
+      ctx.session.wait({ sessionID }).pipe(
+        Effect.ignore,
+        Effect.andThen(
+          exclusive(
+            sessionID,
+            Effect.gen(function* () {
+              if (undelivered.get(sessionID) !== replacement) return
+              const current = yield* read(sessionID)
+              if (current?.id !== replacement.goalID || current.status !== "active") {
+                undelivered.delete(sessionID)
+                return
+              }
+              if (replacement.stopped) {
+                undelivered.delete(sessionID)
+                return yield* settle(sessionID, current, "paused", "Stopped by the user")
+              }
+              yield* ctx.session
+                .synthetic({ sessionID, id: replacement.id, ...kickoff(current), delivery: replacement.delivery })
+                .pipe(Effect.onError(() => restore(sessionID, replacement.previous, replacement.id)))
+            }),
+          ),
+        ),
+      )
 
     // Whether the model called any tool since the goal's last kickoff or continuation. Without that message in view,
     // for example after a compaction, the round counts as progress.
@@ -217,6 +311,7 @@ export const Plugin = define({
         compacted.delete(sessionID)
         return
       }
+      if (undelivered.has(sessionID)) return
       if (goal.boot !== boot())
         return yield* pauseGoal(sessionID, goal.id, "The server restarted while the goal was active")
       // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
@@ -386,7 +481,8 @@ export const Plugin = define({
         Stream.runForEach((event) => {
           const sessionID = event.data.sessionID
           if (event.type === "session.deleted")
-            return FiberMap.remove(timers, sessionID).pipe(
+            return Effect.sync(() => undelivered.delete(sessionID)).pipe(
+              Effect.andThen(FiberMap.remove(timers, sessionID)),
               Effect.andThen(exclusive(sessionID, ctx.storage.remove(PREFIX + sessionID))),
             )
           if (event.type === "session.step.started" || event.type === "session.step.ended")
@@ -400,6 +496,14 @@ export const Plugin = define({
             )
           // Shutdown keeps the goal active; the next process sees the boot change and pauses it.
           if (event.type === "session.execution.interrupted" && event.data.reason !== "user") return Effect.void
+          // Until its kickoff or resume continuation is delivered, the goal has not run, so a failed or stopped
+          // execution was earlier work, and the goal still starts when the message is delivered. A queued message
+          // waits for the next prompt, so the wait limit still pauses the goal if none comes.
+          if (undelivered.has(sessionID)) {
+            return watch(sessionID).pipe(
+              Effect.catchCause((cause) => Effect.logWarning("failed to watch a waiting goal", { sessionID, cause })),
+            )
+          }
           const reason =
             event.type === "session.execution.failed"
               ? `The session failed: ${event.data.error.message}`
@@ -409,6 +513,47 @@ export const Plugin = define({
               Effect.logWarning("failed to pause goal", { sessionID: event.data.sessionID, cause }),
             ),
           )
+        }),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+    // Its own subscription, so the handlers above that wait on a Session's lock never delay a delivery; undoing a
+    // discarded kickoff takes the lock, so it runs in its own fiber.
+    const discards = yield* FiberSet.make()
+    yield* ctx.event
+      .subscribe({
+        types: [
+          "session.inbox.delivered",
+          "session.inbox.cancelled",
+          "session.inbox.delivery.changed",
+          "session.inbox.enqueued",
+          "session.execution.interrupted",
+        ],
+      })
+      .pipe(
+        Stream.runForEach((event) => {
+          const sessionID = event.data.sessionID
+          const pending = undelivered.get(sessionID)
+          if (pending === undefined) return Effect.void
+          // A stop and the prompts after it arrive here in order. Only the user's own prompt supersedes a stop: a
+          // stop can resume pending control work, such as a queued compaction, without the user working again.
+          if (event.type === "session.execution.interrupted")
+            return Effect.sync(() => {
+              if (event.data.reason === "user") pending.stopped = true
+            })
+          if (event.type === "session.inbox.enqueued")
+            return Effect.sync(() => {
+              if (event.data.item.type === "user") pending.stopped = false
+            })
+          if (event.data.inboxID !== pending.id) return Effect.void
+          if (event.type === "session.inbox.delivery.changed")
+            return Effect.sync(() => {
+              pending.delivery = event.data.delivery
+            })
+          // Read now: a revert commit's prompt starts the Session right after it cancels the kickoff.
+          if (event.type === "session.inbox.cancelled")
+            return FiberSet.run(discards, discard(sessionID, pending, pending.stopped)).pipe(Effect.asVoid)
+          return Effect.sync(() => undelivered.delete(sessionID))
         }),
         Effect.forkScoped({ startImmediately: true }),
       )
@@ -483,16 +628,25 @@ export const Plugin = define({
                   updatedAt: yield* Clock.currentTimeMillis,
                   ...(goal.queue && goal.queue.length > 0 ? { queue: goal.queue } : {}),
                 }
+                const id = SessionMessage.ID.create()
+                undelivered.set(input.sessionID, {
+                  id,
+                  goalID: resumed.id,
+                  previous: goal,
+                  delivery: input.delivery,
+                  stopped: false,
+                })
                 yield* write(input.sessionID, resumed)
                 // Without its continuation nothing drives the resumed goal, so a failure puts the paused goal back.
                 return yield* ctx.session
                   .synthetic({
                     sessionID: input.sessionID,
+                    id,
                     text: continuation(resumed, ["The user resumed the goal."]),
                     metadata: { source: "goal", goalID: resumed.id },
                     delivery: input.delivery,
                   })
-                  .pipe(Effect.onError(() => restore(input.sessionID, goal)))
+                  .pipe(Effect.onError(() => restore(input.sessionID, goal, id)))
               }
               if (control === "clear") {
                 if (!goal) return yield* Effect.fail(new Error("No goal is set."))
@@ -523,6 +677,14 @@ export const Plugin = define({
               const titled = { title: session.title, time: { created: DateTime.toEpochMillis(session.time.created) } }
               const rename = session.parentID === undefined && isExactRootFallback(titled)
               const created = start(text, [], yield* Clock.currentTimeMillis)
+              const id = SessionMessage.ID.create()
+              undelivered.set(input.sessionID, {
+                id,
+                goalID: created.id,
+                previous: goal,
+                delivery: input.delivery,
+                stopped: false,
+              })
               yield* write(input.sessionID, created)
               // Without its kickoff nothing drives the goal, and later objectives would queue behind it for good, so a
               // failure from here on, such as an attachment that cannot be read, restores the goal and the title.
@@ -535,18 +697,20 @@ export const Plugin = define({
                   return yield* ctx.session.prompt({
                     ...input.prompt,
                     sessionID: input.sessionID,
+                    id,
                     text: notice.text,
                     metadata: notice.metadata,
                     delivery: input.delivery,
                   })
                 yield* ctx.session.synthetic({
                   sessionID: input.sessionID,
+                  id,
                   ...notice,
                   delivery: input.delivery,
                 })
               }).pipe(
                 Effect.onError(() =>
-                  restore(input.sessionID, goal).pipe(
+                  restore(input.sessionID, goal, id).pipe(
                     Effect.andThen(
                       // A title cannot be unset. Auto-titling treats the exact fallback as untitled, so the
                       // first message still names the Session; a client that only checks for a missing title
