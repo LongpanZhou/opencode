@@ -126,7 +126,7 @@ fn a_remount_while_the_read_is_pending_keeps_the_read() {
 }
 
 #[test]
-fn the_footer_counts_the_queued_goals_and_the_panel_lists_them() {
+fn the_footer_counts_the_queued_goals_and_the_panel_numbers_them() {
     let server = Gated::new(true);
     let h = mount(&server, 100, true);
     h.wait_for("◎ goal");
@@ -142,7 +142,9 @@ fn the_footer_counts_the_queued_goals_and_the_panel_lists_them() {
     let (x, y) = support::at(&h.app.text(), "◎ goal +2").unwrap();
     h.app.click(x, y);
     let screen = h.wait_for("2 queued");
-    assert!(screen.contains("• Write the changelog") && screen.contains("• Tag the release"), "{screen}");
+    // Numbered as `/goal skip <n>` counts them.
+    assert!(screen.contains("1. Write the changelog") && screen.contains("2. Tag the release"), "{screen}");
+    assert!(screen.contains("/goal skip <n> drops number n") && screen.contains("skip s"), "{screen}");
 }
 
 #[test]
